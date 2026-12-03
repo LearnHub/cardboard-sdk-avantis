@@ -43,7 +43,6 @@
 namespace XRRendering {
     extern int g_full_width;
     extern int g_full_height;
-    extern float g_eye_internal_scale;
     extern float g_sharpening_value;
 }
 
@@ -562,10 +561,12 @@ class VulkanDistortionRenderer : public DistortionRenderer {
       VkCommandBuffer command_buffer, uint32_t image_index, int x, int y,
       int width, int height) {
 
+  const float eye_scale =
+      cardboard::rendering::EyeBufferScale(XRRendering::g_full_width);
   const int small_width = cardboard::rendering::ScaledEyeBufferSize(
-      XRRendering::g_full_width, XRRendering::g_eye_internal_scale);
+      XRRendering::g_full_width, eye_scale);
   const int small_height = cardboard::rendering::ScaledEyeBufferSize(
-      XRRendering::g_full_height, XRRendering::g_eye_internal_scale);
+      XRRendering::g_full_height, eye_scale);
 
     // Push constants for vertex shader (distortion UV rect)
     PushConstantsObject push_constants{

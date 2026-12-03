@@ -73,7 +73,6 @@ void NSLog(CFStringRef format, ...);
 
 namespace XRRendering {
     extern bool is_single_pass;
-    extern float g_eye_internal_scale ;
     extern float g_sharpening_value;
     extern int g_texture_width;
     extern int g_texture_height;
@@ -383,17 +382,26 @@ void CardboardDisplayApi::RenderingResourcesSetup(bool isSinglePass)
     int textures_width = screen_params_.viewport_width;
     int textures_height = screen_params_.viewport_height;
     if (set_count > 1) {
+        const float eye_scale = rendering::EyeBufferScale(textures_width / 2);
         textures_width = 2 * std::max(1, rendering::ScaledEyeBufferSize(
-            textures_width / 2, XRRendering::g_eye_internal_scale));
+            textures_width / 2, eye_scale));
         textures_height = std::max(1, rendering::ScaledEyeBufferSize(
-            textures_height, XRRendering::g_eye_internal_scale));
+            textures_height, eye_scale));
     }
     XRRendering::g_texture_width = textures_width / 2;
     XRRendering::g_texture_height = textures_height;
 
     const bool is_texture_array = selected_graphics_api_ == kOpenGlEs3 && isSinglePass;
-    LOGD("%s Rendering - Initialized (%d set(s) of eye textures)",
-         is_texture_array ? "Single Pass" : "Multi Pass", set_count);
+    const float logged_scale =
+        rendering::EyeBufferScale(screen_params_.viewport_width / 2);
+    LOGD("%s Rendering - Initialized (%d set(s) of eye textures, each eye "
+         "rendered at %dx%d of %dx%d)",
+         is_texture_array ? "Single Pass" : "Multi Pass", set_count,
+         rendering::ScaledEyeBufferSize(screen_params_.viewport_width / 2,
+                                        logged_scale),
+         rendering::ScaledEyeBufferSize(screen_params_.viewport_height,
+                                        logged_scale),
+         screen_params_.viewport_width / 2, screen_params_.viewport_height);
 
     for (int set = 0; set < set_count; ++set)
     {
@@ -586,6 +594,11 @@ void CardboardUnity_setRenderParams(bool isSpi, float scale, float sharpening)
     XRRendering::is_single_pass = isSpi;
     XRRendering::g_eye_internal_scale = scale;
     XRRendering::g_sharpening_value = sharpening;
+}
+
+void CardboardUnity_setTargetEyeWidth(int width)
+{
+    XRRendering::g_eye_target_width = width > 0 ? width : 0;
 }
 
 #ifdef __cplusplus

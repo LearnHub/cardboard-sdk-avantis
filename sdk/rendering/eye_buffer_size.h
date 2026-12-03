@@ -18,6 +18,16 @@
 
 #include <algorithm>
 
+namespace XRRendering {
+// The Unity plug-in's resolution settings, defined in
+// unity/xr_provider/display.cc. The scale is the eye's size as a share of
+// the panel's on each axis. The target width, if it is more than 0, is used
+// in its place: the width in pixels to render each eye at, whatever the
+// panel.
+extern float g_eye_internal_scale;
+extern int g_eye_target_width;
+}  // namespace XRRendering
+
 // AVN: The size Unity renders an eye at, from the size the panel shows it at
 // and the plug-in's resolution scale. What tells Unity the size, what
 // allocates the eye textures and what draws them to the panel must all agree
@@ -27,6 +37,21 @@ namespace cardboard::rendering {
 // Scaled sizes are rounded to a multiple of this many pixels, which suits the
 // tiles a mobile GPU renders in.
 constexpr int kEyeBufferSizeMultiple = 16;
+
+// The resolution scale to render the eyes at: the share of the panel's size,
+// on both axes, that the plug-in's settings come to on this panel. A target
+// width gives the same picture on every panel, where a fixed share gives a
+// small one on a small panel that has GPU time to spare. It is never more
+// than 1: a panel narrower than the target is rendered at its own size.
+// @param full_eye_width Width in pixels of one eye as the panel shows it.
+inline float EyeBufferScale(int full_eye_width) {
+  if (XRRendering::g_eye_target_width > 0 && full_eye_width > 0) {
+    return std::min(1.0f,
+                    static_cast<float>(XRRendering::g_eye_target_width) /
+                        static_cast<float>(full_eye_width));
+  }
+  return XRRendering::g_eye_internal_scale;
+}
 
 // @param full_size Size in pixels of one axis of the eye as the panel shows it.
 // @param scale The resolution scale, where 1 is the panel's own size.

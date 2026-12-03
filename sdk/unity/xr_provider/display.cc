@@ -43,6 +43,9 @@ namespace XRRendering {
     // width/height of the normal per-eye size. Adjust via code or expose a JNI setter.
     bool is_single_pass = false;
     float g_eye_internal_scale = 1.0f;
+    // AVN: If more than 0, the width in pixels to render each eye at, used in
+    // place of the scale. See cardboard::rendering::EyeBufferScale().
+    int g_eye_target_width = 0;
     float g_sharpening_value = 0.0f;
     int g_full_width = 0;
     int g_full_height = 0;
@@ -201,10 +204,12 @@ class CardboardDisplayProvider {
     if (!cardboard_display_api_->IsReprojecting()) {
       return false;
     }
+    const float eye_scale =
+        cardboard::rendering::EyeBufferScale(XRRendering::g_full_width);
     const int eye_width = cardboard::rendering::ScaledEyeBufferSize(
-        XRRendering::g_full_width, XRRendering::g_eye_internal_scale);
+        XRRendering::g_full_width, eye_scale);
     const int eye_height = cardboard::rendering::ScaledEyeBufferSize(
-        XRRendering::g_full_height, XRRendering::g_eye_internal_scale);
+        XRRendering::g_full_height, eye_scale);
     if (eye_width <= 0 || eye_height <= 0 ||
         XRRendering::g_texture_width <= 0 ||
         XRRendering::g_texture_height <= 0) {
@@ -242,10 +247,12 @@ class CardboardDisplayProvider {
     }
     // The eye may be rendered into the corner of a larger texture; these match
     // the distortion renderer's u_Scale.
+    const float eye_scale =
+        cardboard::rendering::EyeBufferScale(XRRendering::g_full_width);
     const int eye_width = cardboard::rendering::ScaledEyeBufferSize(
-        XRRendering::g_full_width, XRRendering::g_eye_internal_scale);
+        XRRendering::g_full_width, eye_scale);
     const int eye_height = cardboard::rendering::ScaledEyeBufferSize(
-        XRRendering::g_full_height, XRRendering::g_eye_internal_scale);
+        XRRendering::g_full_height, eye_scale);
     if (eye_width <= 0 || eye_height <= 0 ||
         XRRendering::g_texture_width <= 0 ||
         XRRendering::g_texture_height <= 0) {
@@ -323,8 +330,9 @@ class CardboardDisplayProvider {
             texture_descriptors_.fill({}); // clear both slots
             const int base_eye_w = width_ / 2;
             const int base_eye_h = height_;
-            const int scaled_eye_w = XRRendering::ScaleDim(base_eye_w, XRRendering::g_eye_internal_scale);
-            const int scaled_eye_h = XRRendering::ScaleDim(base_eye_h, XRRendering::g_eye_internal_scale);
+            const float eye_scale = cardboard::rendering::EyeBufferScale(base_eye_w);
+            const int scaled_eye_w = XRRendering::ScaleDim(base_eye_w, eye_scale);
+            const int scaled_eye_h = XRRendering::ScaleDim(base_eye_h, eye_scale);
             XRRendering::g_full_width = base_eye_w;
             XRRendering::g_full_height = base_eye_h;
 
@@ -415,8 +423,9 @@ class CardboardDisplayProvider {
           // Per-eye base dimensions:
           const int base_eye_w = width_ / 2;
           const int base_eye_h = height_;
-          const int scaled_eye_w = XRRendering::ScaleDim(base_eye_w, XRRendering::g_eye_internal_scale);
-          const int scaled_eye_h = XRRendering::ScaleDim(base_eye_h, XRRendering::g_eye_internal_scale);
+          const float eye_scale = cardboard::rendering::EyeBufferScale(base_eye_w);
+          const int scaled_eye_w = XRRendering::ScaleDim(base_eye_w, eye_scale);
+          const int scaled_eye_h = XRRendering::ScaleDim(base_eye_h, eye_scale);
           XRRendering::g_full_width = base_eye_w;
           XRRendering::g_full_height = base_eye_h;
 

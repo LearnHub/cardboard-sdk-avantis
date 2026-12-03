@@ -378,6 +378,14 @@ void CardboardUnity_setGraphicsApi(CardboardGraphicsApi graphics_api);
 
 void CardboardUnity_setRenderParams(bool isSPI, float scale, float sharpening);
 
+/// @brief AVN: Sets the width in pixels to render each eye at, which is used
+///        in place of the scale given to CardboardUnity_setRenderParams().
+///        The height follows the panel's shape, and a panel narrower than the
+///        width is rendered at its own size.
+/// @details Call before rendering starts.
+/// @param width Width of one eye in pixels; 0 or less goes back to the scale.
+void CardboardUnity_setTargetEyeWidth(int width);
+
 /// @brief AVN: Sets whether the Unity project asks for reprojection (see
 ///        unity/android/reprojection.h). A setting on the device can override
 ///        it.

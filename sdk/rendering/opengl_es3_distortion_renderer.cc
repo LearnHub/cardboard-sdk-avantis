@@ -214,7 +214,6 @@ namespace XRRendering {
     extern int g_full_height;
     extern int g_texture_width;
     extern int g_texture_height;
-    extern float g_eye_internal_scale;
     extern float g_sharpening_value;
 }
 
@@ -457,10 +456,11 @@ class OpenGlEs3DistortionRenderer : public DistortionRenderer {
       glUniform2f(uniform_start_, local.left_u, local.bottom_v);
       glUniform2f(uniform_end_,   local.right_u, local.top_v);
 
-      const int small_width = ScaledEyeBufferSize(
-          XRRendering::g_full_width, XRRendering::g_eye_internal_scale);
-      const int small_height = ScaledEyeBufferSize(
-          XRRendering::g_full_height, XRRendering::g_eye_internal_scale);
+      const float eye_scale = EyeBufferScale(XRRendering::g_full_width);
+      const int small_width =
+          ScaledEyeBufferSize(XRRendering::g_full_width, eye_scale);
+      const int small_height =
+          ScaledEyeBufferSize(XRRendering::g_full_height, eye_scale);
 
       // AVN: The part of the texture that holds the eye (see g_texture_width).
       glUniform2f(uniform_scale_,
