@@ -17,6 +17,7 @@
  * the contents of this file if OpenGL ES 3.0 support is not needed.
  */
 #include <array>
+#include <string>
 #include <vector>
 
 #ifdef CARDBOARD_USE_CUSTOM_GL_BINDINGS
@@ -36,6 +37,8 @@
 #endif  // CARDBOARD_USE_CUSTOM_GL_BINDINGS
 #include "distortion_renderer.h"
 #include "include/cardboard.h"
+#include "rendering/eye_buffer_filter.h"
+#include "rendering/eye_buffer_size.h"
 #include "util/is_arg_null.h"
 #include "util/is_initialized.h"
 #include "util/logging.h"
@@ -44,108 +47,73 @@ namespace {
 
     static std::array<GLuint, 2> upscale_tex = {0, 0};
 
+    // AVN: No precision is given, so the texture coordinates are highp: at
+    // mediump they need not tell neighbouring texels of an eye buffer apart.
     constexpr const char* kDistortionVertexShader =
     R"glsl(#version 300 es
-    precision mediump float;
     layout (location = 0) in vec2 a_Position;
     layout (location = 1) in vec2 a_TexCoords;
-    out vec2 v_TexCoords;
+    out highp vec2 v_TexCoords;
 
     void main() {
       gl_Position = vec4(a_Position, 0, 1);
       v_TexCoords = a_TexCoords;
     })glsl";
 
-    // Multi Pass version
-    constexpr const char* kDistortionFragmentShaderTexture2D =
+    // AVN: The fragment shaders for a GL_TEXTURE_2D are in three parts: a
+    // header that defines SAMPLE(uv) to read the eye buffer, the filter that
+    // enlarges and sharpens it, which the Unity plug-in's reprojection uses
+    // too (eye_buffer_filter.h), and a body.
+
+    // One texture for each eye (multi-pass).
+    constexpr const char* kDistortionFragmentHeaderTexture2D =
     R"glsl(#version 300 es
     precision mediump float;
-
     uniform sampler2D u_Texture;
+    #define SAMPLE(uv) texture(u_Texture, uv).rgb
+    )glsl";
 
+    constexpr const char* kDistortionFragmentBodyTexture2D =
+    R"glsl(
     uniform vec2  u_Start;
     uniform vec2  u_End;
-    uniform vec2  u_Scale;       // low_res_size / full_res_size
-    uniform vec2  u_TexelSize;   // 1.0 / low_res_size
-    uniform float u_Sharpen;     // 0.0..~0.35
+    uniform vec2  u_Scale;       // part of the texture that holds the eye
 
-    in vec2 v_TexCoords;
+    in highp vec2 v_TexCoords;
     out vec4 o_FragColor;
 
     void main() {
-    // Distortion UVs with upscaling
-    mediump vec2 coords = u_Start + v_TexCoords * (u_End - u_Start);
-    coords *= u_Scale;
-
-    // Base sample
-    mediump vec3 c = texture(u_Texture, coords).rgb;
-
-    // Early out if sharpening is disabled
-    if (u_Sharpen <= 0.0) {
-        o_FragColor = vec4(c, 1.0);
-        return;
-    }
-
-    // Fixed horizontal offset
-    mediump vec2 off = vec2(0.75 * u_TexelSize.x, 0.0);
-
-    // Neighbor samples
-    mediump vec3 a = texture(u_Texture, coords + off).rgb;
-    mediump vec3 b = texture(u_Texture, coords - off).rgb;
-
-    // Unsharp mask
-    mediump vec3 meanAB = 0.5 * (a + b);
-    mediump vec3 hf     = c - meanAB;
-    mediump vec3 boosted = c + u_Sharpen * hf;
-
-    // Clamp to displayable range
-    o_FragColor = vec4(clamp(boosted, 0.0, 1.0), 1.0);
+      highp vec2 coords = (u_Start + v_TexCoords * (u_End - u_Start)) * u_Scale;
+      o_FragColor = vec4(clamp(SampleEye(coords), 0.0, 1.0), 1.0);
     })glsl";
 
-    // Single Pass version
-    // Approx. ~30–40% faster fragment execution compared to the previous full adaptive shader.
-    // Still great results. (See github history for full adaptive shader code ^_^).
-    constexpr const char* kDistortionFragmentShaderTexture2DArray =
+    // One texture of two layers for both eyes (single-pass).
+    constexpr const char* kDistortionFragmentHeaderTexture2DArray =
     R"glsl(#version 300 es
-precision mediump float;
+    precision mediump float;
+    precision mediump sampler2DArray;
+    uniform sampler2DArray u_TextureArray;
+    uniform int   u_SliceIndex;
+    #define SAMPLE(uv) texture(u_TextureArray, vec3(uv, float(u_SliceIndex))).rgb
+    )glsl";
 
-uniform sampler2DArray u_TextureArray;
-uniform int   u_SliceIndex;
+    // The colours are written to Unity's surface, which is an sRGB one and
+    // encodes what it is given. They are already encoded, so the encoding is
+    // undone first, exactly, and they reach the panel as they were rendered.
+    constexpr const char* kDistortionFragmentBodyTexture2DArray =
+    R"glsl(
+    uniform vec2  u_Start;
+    uniform vec2  u_End;
+    uniform vec2  u_Scale;       // part of the texture that holds the eye
 
-uniform vec2  u_Start;
-uniform vec2  u_End;
-uniform vec2  u_Scale;       // low_res_size / full_res_size
-uniform vec2  u_TexelSize;   // 1.0 / low_res_size
-uniform float u_Sharpen;     // 0.0..~0.35
+    in highp vec2 v_TexCoords;
+    out vec4 o_FragColor;
 
-in vec2 v_TexCoords;
-out vec4 o_FragColor;
-
-void main() {
-    // Distortion UVs with scale applied
-    vec2 coords = u_Start + v_TexCoords * (u_End - u_Start);
-    coords *= u_Scale;
-
-    // Base sample
-    vec3 c = texture(u_TextureArray, vec3(coords, float(u_SliceIndex))).rgb;
-
-    // Optional sharpening
-    if (u_Sharpen > 0.0) {
-        vec2 off = vec2(0.75 * u_TexelSize.x, 0.0);
-        vec3 a = texture(u_TextureArray, vec3(coords + off, float(u_SliceIndex))).rgb;
-        vec3 b = texture(u_TextureArray, vec3(coords - off, float(u_SliceIndex))).rgb;
-        vec3 meanAB  = 0.5 * (a + b);
-        vec3 hf      = c - meanAB;
-        c = c + u_Sharpen * hf;
-    }
-
-    // Clamp to [0,1]
-    c = clamp(c, 0.0, 1.0);
-    // Apply gamma *encoding*
-    vec3 gammaEncoded = pow(c, vec3(2.2));
-
-    o_FragColor = vec4(gammaEncoded, 1.0);
-})glsl";
+    void main() {
+      highp vec2 coords = (u_Start + v_TexCoords * (u_End - u_Start)) * u_Scale;
+      vec3 c = clamp(SampleEye(coords), 0.0, 1.0);
+      o_FragColor = vec4(SrgbToLinear(c), 1.0);
+    })glsl";
 
 #ifdef __ANDROID__
 constexpr const char* kDistortionFragmentShaderTextureExternalOes =
@@ -265,12 +233,21 @@ class OpenGlEs3DistortionRenderer : public DistortionRenderer {
     const char* fragment_shader;
 
     is_single_pass_ = config->single_pass;
+    // AVN: The shaders that enlarge and sharpen the eye buffers.
+    namespace filter = cardboard::rendering::eye_buffer_filter;
+    const std::string fragment_2d =
+        std::string(kDistortionFragmentHeaderTexture2D) +
+        filter::kGlsl + kDistortionFragmentBodyTexture2D;
+    const std::string fragment_2d_array =
+        std::string(kDistortionFragmentHeaderTexture2DArray) +
+        filter::kGlsl + filter::kSrgbToLinearGlsl +
+        kDistortionFragmentBodyTexture2DArray;
     switch (config->texture_type)
     {
       case kGlTexture2D:
         fragment_shader = config->single_pass
-        ? kDistortionFragmentShaderTexture2DArray
-        : kDistortionFragmentShaderTexture2D;
+        ? fragment_2d_array.c_str()
+        : fragment_2d.c_str();
         eye_texture_type_ = GL_TEXTURE_2D;
         break;
 #ifdef __ANDROID__
@@ -284,11 +261,13 @@ class OpenGlEs3DistortionRenderer : public DistortionRenderer {
             "The Cardboard SDK does not support the selected texture type on "
             "this platform. Setting GL_TEXTURE_2D as default.");
 
-        fragment_shader = kDistortionFragmentShaderTexture2D;
+        fragment_shader = fragment_2d.c_str();
         eye_texture_type_ = GL_TEXTURE_2D;
         break;
     }
 
+    // AVN: The external texture's shader is OpenGL ES 2's and takes no part
+    // in the filter.
     program_ = CreateProgram(kDistortionVertexShader, fragment_shader);
     attrib_pos_ = glGetAttribLocation(program_, "a_Position");
     attrib_tex_ = glGetAttribLocation(program_, "a_TexCoords");
@@ -478,19 +457,24 @@ class OpenGlEs3DistortionRenderer : public DistortionRenderer {
       glUniform2f(uniform_start_, local.left_u, local.bottom_v);
       glUniform2f(uniform_end_,   local.right_u, local.top_v);
 
-      const int small_width  = static_cast<int>(XRRendering::g_full_width * XRRendering::g_eye_internal_scale);
-      const int small_height = static_cast<int>(XRRendering::g_full_height * XRRendering::g_eye_internal_scale);
+      const int small_width = ScaledEyeBufferSize(
+          XRRendering::g_full_width, XRRendering::g_eye_internal_scale);
+      const int small_height = ScaledEyeBufferSize(
+          XRRendering::g_full_height, XRRendering::g_eye_internal_scale);
 
       // AVN: The part of the texture that holds the eye (see g_texture_width).
       glUniform2f(uniform_scale_,
                   static_cast<float>(small_width) / static_cast<float>(XRRendering::g_texture_width),
                   static_cast<float>(small_height) / static_cast<float>(XRRendering::g_texture_height));
 
+      namespace filter = cardboard::rendering::eye_buffer_filter;
+      // One texel of the texture, whatever part of it holds the eye.
       glUniform2f(uniform_texel_size_,
-                  1.0f / static_cast<float>(small_width),
-                  1.0f / static_cast<float>(small_height));
+                  1.0f / static_cast<float>(XRRendering::g_texture_width),
+                  1.0f / static_cast<float>(XRRendering::g_texture_height));
 
-      glUniform1f(uniform_sharpen_, XRRendering::g_sharpening_value);
+      glUniform1f(uniform_sharpen_,
+                  filter::Strength(XRRendering::g_sharpening_value));
 
       // Draw mesh
       glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements_vbo_[eye]);

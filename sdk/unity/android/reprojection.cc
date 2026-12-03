@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "jni_utils/android/jni_utils.h"
+#include "rendering/eye_buffer_filter.h"
 #include "util/logging.h"
 
 // Threading. Four kinds of thread come through here:
@@ -94,6 +95,14 @@ constexpr double kPredictionRefreshes = 3.25;
 
 constexpr int64_t kNanosPerSecond = 1000000000;
 
+// EXT_disjoint_timer_query, which times the warp's draw on the GPU. The
+// queries themselves are OpenGL ES 3.0's; only these names are the
+// extension's.
+constexpr GLenum kTimeElapsed = 0x88BF;  // GL_TIME_ELAPSED_EXT
+constexpr GLenum kGpuDisjoint = 0x8FBB;  // GL_GPU_DISJOINT_EXT
+// A result is ready a refresh or two after its draw, so a few are in flight.
+constexpr int kTimerQueries = 4;
+
 constexpr char kVertexShader[] = R"glsl(#version 300 es
 layout (location = 0) in vec2 a_Position;
 layout (location = 1) in vec2 a_TexCoords;
@@ -123,9 +132,9 @@ void main() {
 })glsl";
 
 // The fragment shaders: a header that defines SAMPLE(uv) to read the eye
-// buffer, then this body. It is the distortion pass's scale and sharpen, with
-// the picture's edge carried outwards and faded where the turned ray has left
-// the eye buffer.
+// buffer, the filter the distortion pass uses too (eye_buffer_filter.h), then
+// this body, which carries the picture's edge outwards and fades it where the
+// turned ray has left the eye buffer.
 constexpr char kFragmentHeaderArray[] = R"glsl(#version 300 es
 precision mediump float;
 precision mediump sampler2DArray;
@@ -140,10 +149,16 @@ uniform sampler2D u_Texture;
 #define SAMPLE(uv) texture(u_Texture, uv).rgb
 )glsl";
 
+// In place of the filter when there is no sharpening to do: one sample.
+constexpr char kPlainGlsl[] = R"glsl(
+vec3 SampleEye(highp vec2 uv) {
+  return SAMPLE(uv);
+}
+)glsl";
+
 constexpr char kFragmentBody[] = R"glsl(
 uniform vec2 u_Scale;      // part of the texture that holds the eye
-uniform vec2 u_TexelSize;  // 1 / size of that part in pixels
-uniform float u_Sharpen;
+uniform vec2 u_EyeTexel;   // 1 / size of that part in pixels
 uniform float u_Gamma;
 in highp vec2 v_TexCoords;
 in highp float v_Fade;
@@ -152,14 +167,8 @@ void main() {
   // Held half a texel inside the eye, so that outside it the edge repeats
   // and nothing from the unused part of a larger texture is sampled.
   highp vec2 coords =
-      clamp(v_TexCoords, 0.5 * u_TexelSize, 1.0 - 0.5 * u_TexelSize) * u_Scale;
-  vec3 c = SAMPLE(coords);
-  if (u_Sharpen > 0.0) {
-    highp vec2 offset = vec2(0.75 * u_TexelSize.x, 0.0);
-    vec3 mean = 0.5 * (SAMPLE(coords + offset) + SAMPLE(coords - offset));
-    c = c + u_Sharpen * (c - mean);
-  }
-  c = clamp(c, 0.0, 1.0);
+      clamp(v_TexCoords, 0.5 * u_EyeTexel, 1.0 - 0.5 * u_EyeTexel) * u_Scale;
+  vec3 c = clamp(SampleEye(coords), 0.0, 1.0);
   if (u_Gamma != 1.0) {
     c = pow(c, vec3(u_Gamma));
   }
@@ -225,6 +234,7 @@ struct Program {
   GLint texture = -1;
   GLint layer = -1;
   GLint scale = -1;
+  GLint eye_texel = -1;
   GLint texel_size = -1;
   GLint sharpen = -1;
   GLint gamma = -1;
@@ -565,6 +575,10 @@ class Warp {
         count < 1) {
       config = unity_config;
     }
+    EGLint overlay_samples = 0;
+    eglGetConfigAttrib(display_, config, EGL_SAMPLES, &overlay_samples);
+    CARDBOARD_LOGI("Reprojection: overlay surface has %d samples per pixel",
+                   overlay_samples);
 
     // High priority, so that the GPU takes this context's small draw ahead of
     // whatever Unity has queued. A driver without the extension ignores it.
@@ -605,11 +619,24 @@ class Warp {
     eglQuerySurface(display_, surface_, EGL_WIDTH, &width_);
     eglQuerySurface(display_, surface_, EGL_HEIGHT, &height_);
 
-    if (!CreateProgram(&program_array_, kFragmentHeaderArray) ||
-        !CreateProgram(&program_2d_, kFragmentHeader2D) ||
+    if (!CreateProgram(&program_array_, kFragmentHeaderArray, true) ||
+        !CreateProgram(&program_2d_, kFragmentHeader2D, true) ||
+        !CreateProgram(&plain_array_, kFragmentHeaderArray, false) ||
+        !CreateProgram(&plain_2d_, kFragmentHeader2D, false) ||
         !CreateLayerProgram()) {
       Stop();
       return false;
+    }
+    const char* extensions =
+        reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    has_timer_queries_ =
+        extensions != nullptr &&
+        strstr(extensions, "GL_EXT_disjoint_timer_query") != nullptr;
+    if (has_timer_queries_) {
+      glGenQueries(kTimerQueries, timer_queries_);
+      // Reading it clears it: anything before now is not ours.
+      GLint disjoint = 0;
+      glGetIntegerv(kGpuDisjoint, &disjoint);
     }
     glGenVertexArrays(2, vertex_arrays_);
     glGenBuffers(2, vertex_buffers_);
@@ -643,9 +670,18 @@ class Warp {
         glDeleteSync(last_draw_fence_);
         last_draw_fence_ = nullptr;
       }
+      if (has_timer_queries_) {
+        glDeleteQueries(kTimerQueries, timer_queries_);
+        has_timer_queries_ = false;
+        for (bool& pending : timer_pending_) {
+          pending = false;
+        }
+      }
       glDeleteProgram(program_array_.id);
       glDeleteProgram(program_2d_.id);
       glDeleteProgram(program_layer_.id);
+      glDeleteProgram(plain_array_.id);
+      glDeleteProgram(plain_2d_.id);
       glDeleteVertexArrays(2, vertex_arrays_);
       glDeleteBuffers(2, vertex_buffers_);
       glDeleteBuffers(2, uv_buffers_);
@@ -698,6 +734,7 @@ class Warp {
       SpinDisplayOrientation(display_orientation, start);
     }
 
+    const bool timing = BeginGpuTimer();
     bool drew_frame = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -741,6 +778,9 @@ class Warp {
       }
     }
 
+    if (timing) {
+      glEndQuery(kTimeElapsed);
+    }
     last_draw_fence_ = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     if (!eglSwapBuffers(display_, surface_)) {
       CARDBOARD_LOGE("Reprojection: overlay lost (0x%x)", eglGetError());
@@ -812,9 +852,14 @@ class Warp {
     return true;
   }
 
-  static bool CreateProgram(Program* program, const char* fragment_header) {
+  // @param sharpening Whether the program sharpens, or takes one sample.
+  static bool CreateProgram(Program* program, const char* fragment_header,
+                            bool sharpening) {
     const std::string fragment_source =
-        std::string(fragment_header) + kFragmentBody;
+        std::string(fragment_header) +
+        (sharpening ? cardboard::rendering::eye_buffer_filter::kGlsl
+                    : kPlainGlsl) +
+        kFragmentBody;
     const GLuint id = LinkProgram(kVertexShader, fragment_source.c_str());
     if (id == 0) {
       return false;
@@ -825,6 +870,7 @@ class Warp {
     program->texture = glGetUniformLocation(id, "u_Texture");
     program->layer = glGetUniformLocation(id, "u_Layer");
     program->scale = glGetUniformLocation(id, "u_Scale");
+    program->eye_texel = glGetUniformLocation(id, "u_EyeTexel");
     program->texel_size = glGetUniformLocation(id, "u_TexelSize");
     program->sharpen = glGetUniformLocation(id, "u_Sharpen");
     program->gamma = glGetUniformLocation(id, "u_Gamma");
@@ -985,7 +1031,14 @@ class Warp {
   }
 
   void DrawEyesLocked(const Frame& frame, const float* rotation) {
-    const Program& program = frame.is_texture_array ? program_array_ : program_2d_;
+    // With no sharpening to do, a program that has none in it: one that
+    // has, given a strength of 0, still costs more than one sample a pixel.
+    namespace filter = cardboard::rendering::eye_buffer_filter;
+    const float strength = filter::Strength(frame.sharpen);
+    const Program& program =
+        frame.is_texture_array
+            ? (strength > 0.0f ? program_array_ : plain_array_)
+            : (strength > 0.0f ? program_2d_ : plain_2d_);
     const GLenum target =
         frame.is_texture_array ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
     // Unity's distortion pass raises the single-pass picture to the power 2.2
@@ -1003,9 +1056,19 @@ class Warp {
     glUniformMatrix3fv(program.rotation, 1, GL_FALSE, rotation);
     glUniform1i(program.texture, 0);
     glUniform2f(program.scale, frame.used_u, frame.used_v);
-    glUniform2f(program.texel_size, 1.0f / static_cast<float>(frame.width),
+    glUniform2f(program.eye_texel, 1.0f / static_cast<float>(frame.width),
                 1.0f / static_cast<float>(frame.height));
-    glUniform1f(program.sharpen, frame.sharpen);
+    // The texture may be larger than the part of it that holds the eye.
+    const int texture_width =
+        static_cast<int>(std::lround(frame.width / frame.used_u));
+    const int texture_height =
+        static_cast<int>(std::lround(frame.height / frame.used_v));
+    glUniform2f(program.texel_size,
+                texture_width > 0 ? 1.0f / static_cast<float>(texture_width)
+                                  : 0.0f,
+                texture_height > 0 ? 1.0f / static_cast<float>(texture_height)
+                                   : 0.0f);
+    glUniform1f(program.sharpen, strength);
     glUniform1f(program.gamma, gamma);
     glActiveTexture(GL_TEXTURE0);
     for (int eye = 0; eye < 2; ++eye) {
@@ -1020,6 +1083,49 @@ class Warp {
     }
     glBindVertexArray(0);
     glBindTexture(target, 0);
+  }
+
+  // Collects the GPU times that have come back and, if a query is free,
+  // starts timing this refresh's draw. The time is what the GPU spent on the
+  // overlay's picture: the clear, the two eyes and the head-locked layer. It
+  // runs high when the GPU has no time to spare, as it then includes waits.
+  // @return true if a query was begun, which the caller must end.
+  bool BeginGpuTimer() {
+    if (!has_timer_queries_) {
+      return false;
+    }
+    for (int i = 0; i < kTimerQueries; ++i) {
+      if (!timer_pending_[i]) {
+        continue;
+      }
+      GLuint available = 0;
+      glGetQueryObjectuiv(timer_queries_[i], GL_QUERY_RESULT_AVAILABLE,
+                          &available);
+      if (available == 0) {
+        continue;
+      }
+      // Nanoseconds. 32 bits hold four seconds, far more than a draw takes.
+      GLuint nanos = 0;
+      glGetQueryObjectuiv(timer_queries_[i], GL_QUERY_RESULT, &nanos);
+      timer_pending_[i] = false;
+      // The GPU was interrupted (the device slept, say) and the times since
+      // the last check mean nothing.
+      GLint disjoint = 0;
+      glGetIntegerv(kGpuDisjoint, &disjoint);
+      if (disjoint == 0) {
+        gpu_nanos_ += nanos;
+        max_gpu_nanos_ = std::max<int64_t>(max_gpu_nanos_, nanos);
+        ++gpu_samples_;
+      }
+    }
+    const int next = next_timer_query_;
+    if (timer_pending_[next]) {
+      return false;
+    }
+    glBeginQuery(kTimeElapsed, timer_queries_[next]);
+    timer_pending_[next] = true;
+    next_timer_query_ = (next + 1) % kTimerQueries;
+    return true;
   }
 
   // Counts the refreshes that started late and reports every few seconds.
@@ -1037,9 +1143,11 @@ class Warp {
       CARDBOARD_LOGI(
           "Reprojection: %.1f refreshes/s (%d late, %d skipped to catch up), "
           "%.1f new frames/s, %d refreshes waited on the GPU, slowest draw "
-          "%.1f ms",
+          "%.1f ms, GPU %.2f ms mean %.2f ms slowest (%d timed)",
           refreshes_ / seconds, late_refreshes_, skipped_refreshes_,
-          new_frames_ / seconds, refreshes_waiting_, max_draw_nanos_ * 1e-6);
+          new_frames_ / seconds, refreshes_waiting_, max_draw_nanos_ * 1e-6,
+          gpu_samples_ > 0 ? gpu_nanos_ * 1e-6 / gpu_samples_ : 0.0,
+          max_gpu_nanos_ * 1e-6, gpu_samples_);
       report_start_nanos_ = now;
       skipped_refreshes_ = 0;
       refreshes_ = 0;
@@ -1047,6 +1155,9 @@ class Warp {
       new_frames_ = 0;
       refreshes_waiting_ = 0;
       max_draw_nanos_ = 0;
+      gpu_nanos_ = 0;
+      max_gpu_nanos_ = 0;
+      gpu_samples_ = 0;
     }
   }
 
@@ -1059,6 +1170,9 @@ class Warp {
   Program program_array_;
   Program program_2d_;
   LayerProgram program_layer_;
+  // The eye programs without the sharpening, for when its strength is 0
+  Program plain_array_;
+  Program plain_2d_;
   GLuint vertex_arrays_[2] = {0, 0};
   GLuint vertex_buffers_[2] = {0, 0};
   GLuint uv_buffers_[2] = {0, 0};
@@ -1080,6 +1194,15 @@ class Warp {
   int refreshes_waiting_ = 0;
   int skipped_refreshes_ = 0;
   uint64_t last_serial_ = 0;
+
+  // GPU time of the warp's draw, where the driver can report it
+  bool has_timer_queries_ = false;
+  GLuint timer_queries_[kTimerQueries] = {};
+  bool timer_pending_[kTimerQueries] = {};
+  int next_timer_query_ = 0;
+  int64_t gpu_nanos_ = 0;
+  int64_t max_gpu_nanos_ = 0;
+  int gpu_samples_ = 0;
 };
 
 Warp* warp_ = nullptr;  // warp thread only
@@ -1376,8 +1499,11 @@ void SubmitFrame(const Frame& frame) {
           GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING, &encoding);
       unity_surface_is_srgb_ = encoding == GL_SRGB;
       unity_context_ = context;
-      CARDBOARD_LOGI("Reprojection: Unity's surface is %s",
-                     unity_surface_is_srgb_ ? "sRGB" : "linear");
+      EGLint unity_samples = 0;
+      eglGetConfigAttrib(display_, unity_config_, EGL_SAMPLES, &unity_samples);
+      CARDBOARD_LOGI(
+          "Reprojection: Unity's surface is %s, %d samples per pixel",
+          unity_surface_is_srgb_ ? "sRGB" : "linear", unity_samples);
     }
 
     pending_.valid = true;

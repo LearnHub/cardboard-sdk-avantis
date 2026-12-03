@@ -28,6 +28,8 @@
 #include <string>
 #include <vector>
 
+#include "rendering/eye_buffer_size.h"
+
 // The following block makes log macros available for Android and iOS.
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -381,10 +383,10 @@ void CardboardDisplayApi::RenderingResourcesSetup(bool isSinglePass)
     int textures_width = screen_params_.viewport_width;
     int textures_height = screen_params_.viewport_height;
     if (set_count > 1) {
-        textures_width = 2 * std::max(1, static_cast<int>(
-            (textures_width / 2) * XRRendering::g_eye_internal_scale));
-        textures_height = std::max(1, static_cast<int>(
-            textures_height * XRRendering::g_eye_internal_scale));
+        textures_width = 2 * std::max(1, rendering::ScaledEyeBufferSize(
+            textures_width / 2, XRRendering::g_eye_internal_scale));
+        textures_height = std::max(1, rendering::ScaledEyeBufferSize(
+            textures_height, XRRendering::g_eye_internal_scale));
     }
     XRRendering::g_texture_width = textures_width / 2;
     XRRendering::g_texture_height = textures_height;

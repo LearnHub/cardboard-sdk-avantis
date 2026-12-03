@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 
+#include "rendering/eye_buffer_size.h"
 #include "util/is_arg_null.h"
 #include "unity/xr_provider/load.h"
 #include "unity/xr_provider/math_tools.h"
@@ -54,7 +55,7 @@ namespace XRRendering {
 
     static inline int ScaleDim(int v, float s)
     {
-        return std::max(1, static_cast<int>(v * s));
+        return std::max(1, cardboard::rendering::ScaledEyeBufferSize(v, s));
     }
 }
 
@@ -200,10 +201,10 @@ class CardboardDisplayProvider {
     if (!cardboard_display_api_->IsReprojecting()) {
       return false;
     }
-    const int eye_width = static_cast<int>(XRRendering::g_full_width *
-                                           XRRendering::g_eye_internal_scale);
-    const int eye_height = static_cast<int>(XRRendering::g_full_height *
-                                            XRRendering::g_eye_internal_scale);
+    const int eye_width = cardboard::rendering::ScaledEyeBufferSize(
+        XRRendering::g_full_width, XRRendering::g_eye_internal_scale);
+    const int eye_height = cardboard::rendering::ScaledEyeBufferSize(
+        XRRendering::g_full_height, XRRendering::g_eye_internal_scale);
     if (eye_width <= 0 || eye_height <= 0 ||
         XRRendering::g_texture_width <= 0 ||
         XRRendering::g_texture_height <= 0) {
@@ -241,10 +242,10 @@ class CardboardDisplayProvider {
     }
     // The eye may be rendered into the corner of a larger texture; these match
     // the distortion renderer's u_Scale.
-    const int eye_width = static_cast<int>(XRRendering::g_full_width *
-                                           XRRendering::g_eye_internal_scale);
-    const int eye_height = static_cast<int>(XRRendering::g_full_height *
-                                            XRRendering::g_eye_internal_scale);
+    const int eye_width = cardboard::rendering::ScaledEyeBufferSize(
+        XRRendering::g_full_width, XRRendering::g_eye_internal_scale);
+    const int eye_height = cardboard::rendering::ScaledEyeBufferSize(
+        XRRendering::g_full_height, XRRendering::g_eye_internal_scale);
     if (eye_width <= 0 || eye_height <= 0 ||
         XRRendering::g_texture_width <= 0 ||
         XRRendering::g_texture_height <= 0) {

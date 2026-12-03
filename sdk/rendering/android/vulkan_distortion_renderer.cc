@@ -24,6 +24,7 @@
 #include "rendering/android/shaders/distortion_frag.spv.h"
 #include "rendering/android/shaders/distortion_vert.spv.h"
 #include "rendering/android/vulkan/android_vulkan_loader.h"
+#include "rendering/eye_buffer_size.h"
 #include "util/is_arg_null.h"
 #include "util/is_initialized.h"
 #include "util/logging.h"
@@ -561,8 +562,10 @@ class VulkanDistortionRenderer : public DistortionRenderer {
       VkCommandBuffer command_buffer, uint32_t image_index, int x, int y,
       int width, int height) {
 
-  const int small_width  = static_cast<int>(XRRendering::g_full_width * XRRendering::g_eye_internal_scale); 
-  const int small_height = static_cast<int>(XRRendering::g_full_height * XRRendering::g_eye_internal_scale);
+  const int small_width = cardboard::rendering::ScaledEyeBufferSize(
+      XRRendering::g_full_width, XRRendering::g_eye_internal_scale);
+  const int small_height = cardboard::rendering::ScaledEyeBufferSize(
+      XRRendering::g_full_height, XRRendering::g_eye_internal_scale);
 
     // Push constants for vertex shader (distortion UV rect)
     PushConstantsObject push_constants{
